@@ -51,6 +51,7 @@ mod sync_ui;
 mod terminal_view;
 mod testing;
 mod theme;
+mod tools;
 mod treesitter;
 mod update;
 mod vim;

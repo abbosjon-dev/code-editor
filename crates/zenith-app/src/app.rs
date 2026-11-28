@@ -141,6 +141,9 @@ enum Dialog {
     },
 }
 
+/// A tool of the project: its language, what it is, whether it's installed.
+type ToolRow = (&'static str, crate::tools::Tool, crate::tools::State);
+
 /// "Coverage of changes" window.
 struct ChangesCov {
     /// Against the branch's base (else: uncommitted changes, against HEAD).
@@ -364,6 +367,12 @@ pub struct ZenithApp {
     /// Coverage of changed lines: (against the branch base?, result, summary).
     changes_cov: Option<ChangesCov>,
     show_project_setup: bool,
+    /// Tools of the project: (language, tool, installed).
+    tools: Option<Vec<ToolRow>>,
+    tools_rx: Option<(std::sync::mpsc::Receiver<Vec<ToolRow>>, bool)>,
+    /// Install sessions (terminal tab): check again when they end.
+    tool_installs: Vec<u64>,
+    show_tools: bool,
     /// Profiling sessions: (terminal tab, the file it will write, title).
     pending_profiles: Vec<(u64, PathBuf, String)>,
     /// Show coverage in the gutter (and keep reloading the report).
@@ -517,6 +526,10 @@ impl ZenithApp {
             profile_view: None,
             changes_cov: None,
             show_project_setup: false,
+            tools: None,
+            tools_rx: None,
+            tool_installs: vec![],
+            show_tools: false,
             pending_profiles: vec![],
             show_coverage: false,
             coverage_checked: None,
@@ -887,6 +900,156 @@ impl ZenithApp {
         self.lsp.restart(&mut self.docs);
         self.load_plugins();
         self.save_session();
+        // Which of the project's tools are missing (in the background).
+        if self.remote.is_none() {
+            self.check_tools(false);
+        }
+    }
+
+    /// Look for the project's tools on a thread; `show` opens the window.
+    fn check_tools(&mut self, show: bool) {
+        let Some(ws) = self.workspace.clone() else { return };
+        let (tx, rx) = std::sync::mpsc::channel();
+        let waker = self.waker.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(crate::tools::check(&ws));
+            waker();
+        });
+        self.tools_rx = Some((rx, show));
+    }
+
+    fn poll_tools(&mut self) {
+        // An install finished: look again (the window stays as it was).
+        if !self.tool_installs.is_empty() {
+            let before = self.tool_installs.len();
+            let tabs: Vec<u64> = self.bottom.tabs.iter().filter(|t| t.is_alive()).map(|t| t.id).collect();
+            self.tool_installs.retain(|id| tabs.contains(id));
+            if self.tool_installs.len() < before && self.tools_rx.is_none() {
+                self.check_tools(self.show_tools);
+            }
+        }
+        let Some((rx, show)) = &self.tools_rx else { return };
+        let Ok(found) = rx.try_recv() else { return };
+        let show = *show;
+        self.tools_rx = None;
+        let missing: Vec<&str> = found
+            .iter()
+            .filter(|(_, t, st)| *st != crate::tools::State::Installed && t.need == crate::tools::Need::Required)
+            .map(|(_, t, _)| t.name)
+            .collect();
+        if !show && !missing.is_empty() {
+            self.toast(
+                format!("This project needs {} — Run › Project Tools… shows how to install", missing.join(", ")),
+                NotifyLevel::Warning,
+            );
+        }
+        self.tools = Some(found);
+        if show {
+            self.show_tools = true;
+        }
+    }
+
+    fn tools_window(&mut self, ctx: &egui::Context) {
+        if !self.show_tools {
+            return;
+        }
+        let Some(found) = self.tools.clone() else { return };
+        let p = self.colors.clone();
+        let mut open = true;
+        let mut install: Option<(String, String)> = None;
+        let mut rescan = false;
+        egui::Window::new("Project tools")
+            .id(egui::Id::new("zenith-project-tools"))
+            .open(&mut open)
+            .default_width(620.0)
+            .collapsible(false)
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("What this project's languages need on this computer").small().color(p.text_dim),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui.small_button("⟳ Check again").clicked() {
+                            rescan = true;
+                        }
+                    });
+                });
+                ui.separator();
+                if found.is_empty() {
+                    ui.label(RichText::new("No known languages found in this folder.").color(p.text_dim));
+                    return;
+                }
+                egui::ScrollArea::vertical().max_height(520.0).show(ui, |ui| {
+                    let mut lang = "";
+                    for (l, t, st) in &found {
+                        let ok = *st == crate::tools::State::Installed;
+                        if *l != lang {
+                            lang = l;
+                            ui.add_space(4.0);
+                            ui.label(RichText::new(l.to_uppercase()).small().strong().color(p.text_dim));
+                        }
+                        ui.horizontal(|ui| {
+                            let (mark, color) = match (ok, t.need) {
+                                (true, _) => ("✓", p.success),
+                                (false, _) if matches!(st, crate::tools::State::OffPath(_)) => ("!", p.warning),
+                                (false, crate::tools::Need::Required) => ("✗", p.error),
+                                (false, _) => ("○", p.warning),
+                            };
+                            ui.label(RichText::new(mark).color(color));
+                            ui.vertical(|ui| {
+                                ui.set_width(330.0);
+                                ui.label(RichText::new(t.name).strong());
+                                let need = if t.need == crate::tools::Need::Required { "required — " } else { "" };
+                                ui.label(RichText::new(format!("{need}{}", t.purpose)).small().color(p.text_faint));
+                            });
+                            if let crate::tools::State::OffPath(dir) = st {
+                                ui.label(
+                                    RichText::new(format!("installed in {}, which isn't on PATH", dir.display()))
+                                        .small()
+                                        .color(p.warning),
+                                )
+                                .on_hover_text(format!(
+                                    "Add it to PATH (e.g. in ~/.profile: export PATH=\"{}:$PATH\") and restart Zenith, \
+                                     or set the full path in settings (language_servers / debugger).",
+                                    dir.display()
+                                ));
+                            } else if !ok {
+                                match &t.install {
+                                    Some(cmd) => {
+                                        if ui.button("Install").on_hover_text(cmd).clicked() {
+                                            install = Some((t.name.to_string(), cmd.clone()));
+                                        }
+                                    }
+                                    None => {
+                                        if ui.button("How to install ↗").clicked() {
+                                            open_url(t.url);
+                                        }
+                                    }
+                                }
+                            }
+                        });
+                    }
+                });
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new(
+                        "Install commands run in a terminal: you see what they do and can answer their questions.",
+                    )
+                    .small()
+                    .color(p.text_faint),
+                );
+            });
+        self.show_tools = open;
+        if let Some((name, cmd)) = install {
+            let c = crate::run::RunConfig { name: format!("Install {name}"), command: cmd, ..Default::default() };
+            self.start_run_on(c, None);
+            if let Some(r) = self.runs.sessions.last() {
+                self.tool_installs.push(r.tab);
+            }
+        }
+        if rescan {
+            self.check_tools(true);
+        }
     }
 
     fn refresh_trees(&mut self) {
@@ -2102,6 +2265,13 @@ impl ZenithApp {
                         }
                     }
                 }
+            }
+            Cmd::ProjectTools => {
+                if self.workspace.is_none() {
+                    self.toast("Open a folder first", NotifyLevel::Info);
+                    return;
+                }
+                self.check_tools(true);
             }
             Cmd::ProjectSetup => {
                 if self.workspace.is_none() {
@@ -4320,6 +4490,7 @@ impl ZenithApp {
                 ui.separator();
                 item(ui, Cmd::DebugStart, "Start Debugging");
                 item(ui, Cmd::ProjectSetup, "Project Setup…");
+                item(ui, Cmd::ProjectTools, "Project Tools…");
                 item(ui, Cmd::OpenRunConfig, "Open run.toml");
                 item(ui, Cmd::OpenLaunchConfig, "Open launch.toml");
             });
@@ -9534,6 +9705,7 @@ impl eframe::App for ZenithApp {
             || self.history.is_some()
             || self.inline_edit.is_some()
             || self.show_project_setup
+            || self.show_tools
             || self.changes_cov.is_some()
             || self.line_history.is_some()
             || self.profile_view.is_some()
@@ -9962,6 +10134,8 @@ impl ZenithApp {
         self.changes_window(ctx);
         self.settings_window(ctx);
         self.inline_edit_window(ctx);
+        self.poll_tools();
+        self.tools_window(ctx);
         self.changes_cov_window(ctx);
         if self.show_project_setup {
             let mut open = true;
