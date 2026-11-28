@@ -117,3 +117,4 @@ uchun O(n²) hisob).
 - [x] Saqlaganda run'ni qayta ishga tushirish (watch rejimi)
 - [x] Qator tarixi (`git log -L`), test coverage gutter'da, profiler va flame graph, AI'ga kontekst yuborish (DB/HTTP/Docker/Run)
 - [x] O'zgarishlar coverage'i, profillarni solishtirish, samply (macOS/Windows), Project setup oynasi
+- [x] Benchmark tarixi, Project tools (vositalarni tekshirish/o'rnatish), profilni AI bilan tahlil, multi-root Run

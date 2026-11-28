@@ -258,6 +258,15 @@ Tarmoqdagi (`192.168…`) URL yonidagi **▦** — telefonda ochish uchun QR kod
   macOS / Windows'da **samply** (Firefox Profiler brauzerda ochiladi, `cargo install samply`).
 - **Project setup** — *Run → Project Setup…*: `.zenith/` dagi run.toml, launch.toml, databases.toml, settings.toml holati
   (bor/yo'q, nechta konfiguratsiya, xatolar), shablondan yaratish, profillarni `.gitignore`ga qo'shish.
+- **Benchmark tarixi** — *Testing: Run Benchmarks* (cargo bench / criterion, `go test -bench`, pytest-benchmark): natijalar
+  commit bilan `.zenith/benchmarks.jsonl`ga yoziladi; *Benchmark History…* har benchmark grafigi, oxirgi qiymat va
+  oldingisiga nisbatan o'zgarish (bitta o'lchovdagi farq shovqin bo'lishi mumkin — takrorlanganiga ishoning).
+- **Project tools** — papka ochilganda loyiha tillari uchun kerakli vositalar tekshiriladi (kompilyator/SDK, til serveri,
+  debugger, coverage, profiler); zarur biri yo'q bo'lsa ogohlantiradi. *Run → Project Tools…*: ✓ / yo'q / "PATH'da emas",
+  **Install** shu OS buyrug'ini (brew / winget / apt, rustup, pip, npm, go install) terminalda ishga tushiradi.
+- **Profil → AI** — profil oynasidagi **✳ Speed it up with AI**: eng sekin funksiyalar, qatorlar va chaqiruv yo'llari agentga.
+- **Ko'p papkali Run** — multi-root ish maydonida boshqa papkalarning run konfiguratsiyalari ham (`[papka] nomi`) ro'yxatda;
+  `zenith papka1 papka2` ikkalasini bitta ish maydonida ochadi.
 - **Qator tarixi** — belgilangan qatorlar yoki kursor turgan funksiya qaysi commit'larda va qanday o'zgargani
   (*Git: Show Line History* yoki editorda o'ng tugma): har commit xabari va o'sha qatorlar diff'i bilan.
 - **✳ AI bilan** — so'rov natijasi, HTTP javobi, konteyner va Run xatolari yonidagi ✳ tugmalari kerakli kontekstni
