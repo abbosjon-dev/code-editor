@@ -373,6 +373,9 @@ pub struct ZenithApp {
     /// Install sessions (terminal tab): check again when they end.
     tool_installs: Vec<u64>,
     show_tools: bool,
+    bench_view: Option<crate::bench::View>,
+    /// A benchmark run: (terminal tab, folder).
+    pending_bench: Option<(u64, PathBuf)>,
     /// Profiling sessions: (terminal tab, the file it will write, title).
     pending_profiles: Vec<(u64, PathBuf, String)>,
     /// Show coverage in the gutter (and keep reloading the report).
@@ -530,6 +533,8 @@ impl ZenithApp {
             tools_rx: None,
             tool_installs: vec![],
             show_tools: false,
+            bench_view: None,
+            pending_bench: None,
             pending_profiles: vec![],
             show_coverage: false,
             coverage_checked: None,
@@ -904,6 +909,41 @@ impl ZenithApp {
         if self.remote.is_none() {
             self.check_tools(false);
         }
+    }
+
+    /// A benchmark run ended: read its results, save them with the commit.
+    fn poll_bench(&mut self) {
+        let Some((tab, root)) = self.pending_bench.clone() else { return };
+        let Some(t) = self.bottom.tabs.iter().find(|t| t.id == tab) else {
+            self.pending_bench = None;
+            return;
+        };
+        if t.is_alive() {
+            return;
+        }
+        self.pending_bench = None;
+        let text = t.term.as_ref().map(|t| t.logical_lines().join("\n")).unwrap_or_default();
+        let mut results = crate::bench::parse_output(&text);
+        if let Ok(js) = std::fs::read_to_string(crate::bench::pytest_json(&root)) {
+            results.extend(crate::bench::parse_pytest_json(&js));
+        }
+        if results.is_empty() {
+            self.toast("No benchmark results in the output (did they build and run?)", NotifyLevel::Warning);
+            return;
+        }
+        let git = self.git_for(&root).map(|g| g.runner());
+        let get = |args: &[&str]| git.as_ref().and_then(|r| r.git(args).ok()).unwrap_or_default().trim().to_string();
+        let run = crate::bench::Run {
+            time: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64),
+            commit: get(&["rev-parse", "HEAD"]),
+            subject: get(&["log", "-1", "--format=%s"]),
+            dirty: !get(&["status", "--porcelain", "--untracked-files=no"]).is_empty(),
+            results,
+        };
+        if let Err(e) = crate::bench::append(&root, &run) {
+            self.toast(format!("Saving benchmark results: {e}"), NotifyLevel::Error);
+        }
+        self.bench_view = Some(crate::bench::View::new(crate::bench::load(&root)));
     }
 
     /// Look for the project's tools on a thread; `show` opens the window.
@@ -2265,6 +2305,36 @@ impl ZenithApp {
                         }
                     }
                 }
+            }
+            Cmd::RunBenchmarks => {
+                let Some(ws) = self.workspace.clone() else { return };
+                if self.remote.is_some() {
+                    self.toast("Benchmark history is for folders on this computer", NotifyLevel::Info);
+                    return;
+                }
+                match crate::bench::command(&ws) {
+                    Some((lang, command)) => {
+                        let _ = std::fs::remove_file(crate::bench::pytest_json(&ws));
+                        let _ = std::fs::create_dir_all(ws.join(".zenith"));
+                        let c = crate::run::RunConfig {
+                            name: format!("{lang}: benchmarks"),
+                            command,
+                            ..Default::default()
+                        };
+                        self.start_run_on(c, None);
+                        if let Some(r) = self.runs.sessions.last() {
+                            self.pending_bench = Some((r.tab, ws));
+                        }
+                    }
+                    None => self.toast(
+                        "No benchmarks recognized (cargo bench, go test -bench, pytest-benchmark)",
+                        NotifyLevel::Info,
+                    ),
+                }
+            }
+            Cmd::ShowBenchmarks => {
+                let Some(ws) = self.workspace.clone() else { return };
+                self.bench_view = Some(crate::bench::View::new(crate::bench::load(&ws)));
             }
             Cmd::ProjectTools => {
                 if self.workspace.is_none() {
@@ -4485,6 +4555,8 @@ impl ZenithApp {
                 item(ui, Cmd::RunTestsWithCoverage, "Run Tests with Coverage");
                 item(ui, Cmd::ToggleCoverage, "Show / Hide Coverage");
                 item(ui, Cmd::CoverageOfChanges, "Coverage of Changes…");
+                item(ui, Cmd::RunBenchmarks, "Run Benchmarks");
+                item(ui, Cmd::ShowBenchmarks, "Benchmark History…");
                 item(ui, Cmd::NewHttpRequest, "New HTTP Request File");
                 item(ui, Cmd::SendHttpRequest, "Send HTTP Request");
                 ui.separator();
@@ -9706,6 +9778,7 @@ impl eframe::App for ZenithApp {
             || self.inline_edit.is_some()
             || self.show_project_setup
             || self.show_tools
+            || self.bench_view.is_some()
             || self.changes_cov.is_some()
             || self.line_history.is_some()
             || self.profile_view.is_some()
@@ -10136,6 +10209,16 @@ impl ZenithApp {
         self.inline_edit_window(ctx);
         self.poll_tools();
         self.tools_window(ctx);
+        if self.pending_bench.is_some() {
+            self.poll_bench();
+        }
+        if let Some(v) = &mut self.bench_view {
+            let mut open = true;
+            v.ui(ctx, &self.colors.clone(), &mut open);
+            if !open {
+                self.bench_view = None;
+            }
+        }
         self.changes_cov_window(ctx);
         if self.show_project_setup {
             let mut open = true;

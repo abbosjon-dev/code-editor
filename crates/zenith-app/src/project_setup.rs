@@ -98,7 +98,7 @@ pub fn status(kind: Kind, root: &Path) -> Status {
 }
 
 /// Lines a project's .gitignore should have for Zenith's own files.
-pub const IGNORE: &[&str] = &[".zenith/profile-*"];
+pub const IGNORE: &[&str] = &[".zenith/profile-*", ".zenith/benchmarks.jsonl", ".zenith/bench-last.json"];
 
 /// Which of [`IGNORE`] the folder's .gitignore lacks.
 pub fn missing_ignores(root: &Path) -> Vec<&'static str> {
@@ -112,7 +112,7 @@ pub fn add_ignores(root: &Path) -> std::io::Result<()> {
     if !text.is_empty() && !text.ends_with('\n') {
         text.push('\n');
     }
-    text.push_str("# Zenith: local profiles\n");
+    text.push_str("# Zenith: local profiles and benchmark results\n");
     for l in missing_ignores(root) {
         text.push_str(l);
         text.push('\n');
@@ -178,9 +178,12 @@ pub fn ui(ctx: &egui::Context, p: &Palette, root: &Path, open: &mut bool) -> Opt
                 ui.separator();
                 ui.horizontal_wrapped(|ui| {
                     ui.label(
-                        RichText::new(format!("Profiles are personal: keep them out of Git ({}).", missing.join(", ")))
-                            .small()
-                            .color(p.warning),
+                        RichText::new(format!(
+                            "Profiles and benchmark results are per computer: keep them out of Git ({}).",
+                            missing.join(", ")
+                        ))
+                        .small()
+                        .color(p.warning),
                     );
                     if ui.small_button("Add to .gitignore").clicked() {
                         action = Some(Action::AddIgnores);
@@ -219,7 +222,7 @@ mod tests {
         std::fs::write(Kind::Settings.path(&d), "tab_size = 2\nshell = \"x\"\n").unwrap();
         assert!(matches!(status(Kind::Settings, &d), Status::Error(e) if e.contains("shell")));
         std::fs::write(d.join(".gitignore"), "target").unwrap();
-        assert_eq!(missing_ignores(&d), [".zenith/profile-*"]);
+        assert_eq!(missing_ignores(&d), IGNORE);
         add_ignores(&d).unwrap();
         assert!(missing_ignores(&d).is_empty());
         assert!(std::fs::read_to_string(d.join(".gitignore")).unwrap().starts_with("target\n"));

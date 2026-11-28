@@ -3,6 +3,7 @@
 
 mod app;
 mod backup;
+mod bench;
 mod changeset;
 mod commands;
 mod compare;
