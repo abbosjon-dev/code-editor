@@ -215,6 +215,21 @@ pub fn load(root: &Path) -> (Vec<RunConfig>, Option<String>) {
     (compound_cfgs, err)
 }
 
+/// Configurations of another folder of the workspace: named after it, run
+/// in it (an absolute cwd, which `Path::join` keeps as is).
+pub fn in_folder(cfgs: Vec<RunConfig>, root: &Path) -> Vec<RunConfig> {
+    let folder = root.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    cfgs.into_iter()
+        .map(|mut c| {
+            let dir = if c.cwd.is_empty() { root.to_path_buf() } else { root.join(&c.cwd) };
+            c.cwd = dir.to_string_lossy().into_owned();
+            c.compound = c.compound.iter().map(|m| format!("[{folder}] {m}")).collect();
+            c.name = format!("[{folder}] {}", c.name);
+            c
+        })
+        .collect()
+}
+
 /// Variables of a `.env` file: `KEY=value`, `export KEY=value`, quoted
 /// values, `#` comments.
 pub fn parse_env_file(text: &str) -> Vec<(String, String)> {
@@ -707,6 +722,17 @@ mod tests {
         assert_eq!(cfgs.len(), 1);
         assert_eq!((cfgs[0].kind, cfgs[0].env.clone()), (Kind::Expo, vec![("A".into(), "1".into())]));
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn other_folders() {
+        let c = RunConfig { name: "API".into(), command: "x".into(), cwd: "srv".into(), ..Default::default() };
+        let all = RunConfig { name: "All".into(), compound: vec!["API".into()], ..Default::default() };
+        let root = std::env::temp_dir().join("backend");
+        let v = in_folder(vec![c, all], &root);
+        assert_eq!(v[0].name, "[backend] API");
+        assert_eq!(Path::new("/elsewhere").join(&v[0].cwd), root.join("srv"));
+        assert_eq!(v[1].compound, ["[backend] API"]);
     }
 
     #[test]

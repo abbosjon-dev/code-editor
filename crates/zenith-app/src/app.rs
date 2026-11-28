@@ -588,8 +588,11 @@ impl ZenithApp {
             Some(_) => {
                 for p in &paths {
                     if p.is_dir() {
+                        // Several folders: one multi-root workspace (like `code a b`).
                         if app.workspace.is_none() {
                             app.open_workspace(p.clone());
+                        } else {
+                            app.add_root(p.clone());
                         }
                     } else {
                         if app.workspace.is_none() {
@@ -1008,6 +1011,7 @@ impl ZenithApp {
         let git = Git::open(&path).filter(|g| !self.all_gits().any(|o| o.root == g.root));
         self.extra_gits.push(git);
         self.extra_trees.push(FileTree::new(path));
+        self.runs.configs = None;
         self.save_session();
     }
 
@@ -1016,6 +1020,7 @@ impl ZenithApp {
             self.extra_trees.remove(i);
             self.extra_index.remove(i);
             self.extra_gits.remove(i);
+            self.runs.configs = None;
             self.scm_repo = 0;
             self.update_tree_git_status();
             self.save_session();
@@ -7407,10 +7412,20 @@ impl ZenithApp {
 
     fn run_configurations(&mut self) -> (Vec<crate::run::RunConfig>, Option<String>) {
         if self.runs.configs.is_none() {
-            let loaded = match &self.workspace {
+            let mut loaded = match &self.workspace {
                 Some(ws) => crate::run::load(ws),
                 None => (vec![], None),
             };
+            // The other folders of a multi-root workspace: their configurations
+            // run in their folder (an absolute cwd) and carry its name.
+            let extra: Vec<PathBuf> = self.extra_trees.iter().map(|t| t.root.clone()).collect();
+            for root in extra {
+                let (cfgs, err) = crate::run::load(&root);
+                loaded.0.extend(crate::run::in_folder(cfgs, &root));
+                if loaded.1.is_none() {
+                    loaded.1 = err;
+                }
+            }
             self.runs.configs = Some(loaded);
         }
         self.runs.configs.clone().unwrap_or_default()
