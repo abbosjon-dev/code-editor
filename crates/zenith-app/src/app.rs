@@ -9986,7 +9986,10 @@ impl ZenithApp {
             if !open {
                 self.profile_view = None;
             }
-            if let Some(crate::profile::Action::Open(path, line)) = act {
+            if let Some(crate::profile::Action::AskAi(prompt)) = act {
+                self.profile_view = None;
+                self.send_to_agent(prompt, true, None);
+            } else if let Some(crate::profile::Action::Open(path, line)) = act {
                 if self.open_file(&path) {
                     if let Some(doc) = self.docs.get_mut(self.active) {
                         doc.goto_line(line.saturating_sub(1) as usize);

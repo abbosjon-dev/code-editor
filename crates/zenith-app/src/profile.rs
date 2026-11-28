@@ -302,6 +302,63 @@ fn pick(
 
 pub enum Action {
     Open(PathBuf, u32),
+    /// Ask the AI agent to speed it up (the prompt).
+    AskAi(String),
+}
+
+/// A prompt for the agent: where the time goes (functions, lines, the
+/// heaviest call paths) and, when comparing, what changed.
+pub fn ai_prompt(p: &Profile, title: &str, compare: Option<&Comparison>) -> String {
+    let total = p.total.max(1) as f64;
+    let pct = |n: u64| n as f64 * 100.0 / total;
+    let at = |f: &Frame| match (&f.file, f.line) {
+        (Some(file), Some(l)) => format!(" ({file}:{l})"),
+        (Some(file), None) => format!(" ({file})"),
+        _ => String::new(),
+    };
+    let mut s = format!(
+        "This is a CPU profile of `{title}` in this project ({} samples). Find why it is slow and make it faster: \
+         look at the code below, propose concrete changes and apply them. Keep behavior the same.\n\n\
+         Functions with the most time in themselves:\n",
+        p.total
+    );
+    for (f, n) in p.hot_functions.iter().take(12) {
+        s.push_str(&format!("- {:.1}% {}{}\n", pct(*n), f.name, at(f)));
+    }
+    if !p.hot_lines.is_empty() {
+        s.push_str("\nHottest lines:\n");
+        for ((file, line), n) in p.hot_lines.iter().take(10) {
+            s.push_str(&format!("- {:.1}% {file}:{line}\n", pct(*n)));
+        }
+    }
+    // The heaviest call paths: follow the widest child from the root.
+    s.push_str("\nHeaviest call paths:\n");
+    let mut shown = 0;
+    let mut starts: Vec<usize> = p.nodes[0].children.clone();
+    starts.truncate(3);
+    for start in starts {
+        let mut path = vec![];
+        let mut i = start;
+        loop {
+            path.push(p.nodes[i].frame.name.clone());
+            match p.nodes[i].children.first() {
+                Some(&c) if p.nodes[c].total * 5 >= p.nodes[i].total => i = c,
+                _ => break,
+            }
+        }
+        s.push_str(&format!("- {:.1}% {}\n", pct(p.nodes[start].total), path.join(" → ")));
+        shown += 1;
+    }
+    if shown == 0 {
+        s.push_str("- (none)\n");
+    }
+    if let Some(c) = compare {
+        s.push_str(&format!("\nCompared with the earlier profile {} (change in share of time):\n", c.name));
+        for (f, d) in c.self_changes.iter().take(10) {
+            s.push_str(&format!("- {d:+.1} points {}{}\n", f.name, at(f)));
+        }
+    }
+    s
 }
 
 /// The profile window.
@@ -393,6 +450,13 @@ impl View {
                                 None => {}
                             }
                         }
+                    }
+                    if ui
+                        .button("✳ Speed it up with AI")
+                        .on_hover_text("Send the hottest functions, lines and call paths to the AI agent")
+                        .clicked()
+                    {
+                        action = Some(Action::AskAi(ai_prompt(&self.profile, &self.title, self.compare.as_ref())));
                     }
                     if self.compare.is_some() {
                         ui.label(RichText::new("■ slower").small().color(Color32::from_rgb(0xe0, 0x50, 0x50)));
@@ -669,6 +733,15 @@ myapp  1234 100.001001:     1001 cycles:\n\
         let names: Vec<&str> = s[0].0.iter().map(|f| f.name.as_str()).collect();
         assert_eq!(names, ["myapp", "__libc_start_main", "main", "work::hot"]);
         assert_eq!(s[0].1, 2);
+    }
+
+    #[test]
+    fn ai_prompt_lists_hot_spots() {
+        let p = Profile::build(&parse_collapsed(PYSPY));
+        let s = ai_prompt(&p, "main.py", None);
+        assert!(s.contains("63.3% slow_sum (main.py:6)"), "{s}");
+        assert!(s.contains("45.6% main.py:7"));
+        assert!(s.contains("100.0% <module> → main → slow_sum"));
     }
 
     #[test]
