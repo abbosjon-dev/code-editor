@@ -923,9 +923,11 @@ impl ZenithApp {
         }
         self.pending_bench = None;
         let text = t.term.as_ref().map(|t| t.logical_lines().join("\n")).unwrap_or_default();
-        let mut results = crate::bench::parse_output(&text);
+        let (mut results, mut spread) = crate::bench::summarize(crate::bench::parse_samples(&text));
         if let Ok(js) = std::fs::read_to_string(crate::bench::pytest_json(&root)) {
-            results.extend(crate::bench::parse_pytest_json(&js));
+            let (m, s) = crate::bench::parse_pytest_full(&js);
+            results.extend(m);
+            spread.extend(s);
         }
         if results.is_empty() {
             self.toast("No benchmark results in the output (did they build and run?)", NotifyLevel::Warning);
@@ -939,6 +941,7 @@ impl ZenithApp {
             subject: get(&["log", "-1", "--format=%s"]),
             dirty: !get(&["status", "--porcelain", "--untracked-files=no"]).is_empty(),
             results,
+            spread,
         };
         if let Err(e) = crate::bench::append(&root, &run) {
             self.toast(format!("Saving benchmark results: {e}"), NotifyLevel::Error);

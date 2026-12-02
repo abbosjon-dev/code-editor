@@ -21,6 +21,9 @@ pub struct Run {
     /// Uncommitted changes were there.
     pub dirty: bool,
     pub results: BTreeMap<String, f64>,
+    /// How much the repeated samples varied (fraction of the median).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub spread: BTreeMap<String, f64>,
 }
 
 pub fn history_path(root: &Path) -> PathBuf {
@@ -34,11 +37,12 @@ pub fn pytest_json(root: &Path) -> PathBuf {
 
 /// The command that runs the folder's benchmarks.
 pub fn command(root: &Path) -> Option<(&'static str, String)> {
+    // Several runs (their median counts) so one noisy run doesn't decide.
     if root.join("Cargo.toml").exists() {
-        return Some(("Rust", "cargo bench".into()));
+        return Some(("Rust", ["cargo bench"; 3].join(" && ")));
     }
     if root.join("go.mod").exists() {
-        return Some(("Go", "go test -run '^$' -bench . -benchmem ./...".into()));
+        return Some(("Go", format!("go test -run '^$' -bench . -benchmem -count={REPEAT} ./...")));
     }
     let py = ["pyproject.toml", "setup.py", "pytest.ini", "requirements.txt"].iter().any(|f| root.join(f).exists());
     if py {
@@ -66,8 +70,14 @@ fn unit_ns(u: &str) -> Option<f64> {
 /// ns/iter`, Go `BenchmarkX-8  100  1234 ns/op`, criterion `x  time:
 /// [1.0 µs 1.1 µs 1.2 µs]` (the middle value; the name may be on the line
 /// before).
+#[cfg(test)]
 pub fn parse_output(text: &str) -> BTreeMap<String, f64> {
-    let mut out = BTreeMap::new();
+    summarize(parse_samples(text)).0
+}
+
+/// Every time printed per benchmark (several when it was run repeatedly).
+pub fn parse_samples(text: &str) -> BTreeMap<String, Vec<f64>> {
+    let mut out: BTreeMap<String, Vec<f64>> = BTreeMap::new();
     let mut last_name: Option<String> = None;
     for raw in text.lines() {
         let l = raw.trim_end();
@@ -81,7 +91,7 @@ pub fn parse_output(text: &str) -> BTreeMap<String, f64> {
                 let n: Option<f64> = n.replace(',', "").parse().ok();
                 let u = unit.split('/').next().and_then(unit_ns);
                 if let (Some(n), Some(u)) = (n, u) {
-                    out.insert(name, n * u);
+                    out.entry(name).or_default().push(n * u);
                 }
             }
             continue;
@@ -94,7 +104,7 @@ pub fn parse_output(text: &str) -> BTreeMap<String, f64> {
                     // BenchmarkParse-8 → Parse
                     let name = w[0].trim_start_matches("Benchmark");
                     let name = name.rsplit_once('-').filter(|(_, n)| n.parse::<u32>().is_ok()).map_or(name, |(a, _)| a);
-                    out.insert(name.to_string(), v);
+                    out.entry(name.to_string()).or_default().push(v);
                 }
             }
             continue;
@@ -108,7 +118,7 @@ pub fn parse_output(text: &str) -> BTreeMap<String, f64> {
             if w.len() >= 4 {
                 if let (Ok(v), Some(u)) = (w[2].parse::<f64>(), unit_ns(w[3])) {
                     if !name.is_empty() {
-                        out.insert(name, v * u);
+                        out.entry(name).or_default().push(v * u);
                     }
                 }
             }
@@ -122,16 +132,76 @@ pub fn parse_output(text: &str) -> BTreeMap<String, f64> {
     out
 }
 
-/// pytest-benchmark's JSON: `benchmarks[].name`, `stats.mean` (seconds).
-pub fn parse_pytest_json(text: &str) -> BTreeMap<String, f64> {
-    let v: serde_json::Value = serde_json::from_str(text).unwrap_or_default();
-    v["benchmarks"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|b| Some((b["name"].as_str()?.to_string(), b["stats"]["mean"].as_f64()? * 1e9)))
-        .collect()
+/// The median of each benchmark's samples, and their spread: half the
+/// range around the median, as a fraction of it (0 with one sample).
+pub fn summarize(samples: BTreeMap<String, Vec<f64>>) -> (BTreeMap<String, f64>, BTreeMap<String, f64>) {
+    let mut med = BTreeMap::new();
+    let mut spread = BTreeMap::new();
+    for (name, mut v) in samples {
+        if v.is_empty() {
+            continue;
+        }
+        v.sort_by(f64::total_cmp);
+        let m = if v.len() % 2 == 1 { v[v.len() / 2] } else { (v[v.len() / 2 - 1] + v[v.len() / 2]) / 2.0 };
+        if v.len() > 1 && m > 0.0 {
+            spread.insert(name.clone(), (v[v.len() - 1] - v[0]) / 2.0 / m);
+        }
+        med.insert(name, m);
+    }
+    (med, spread)
 }
+
+/// pytest-benchmark's JSON: `benchmarks[].name`, `stats.mean` (seconds).
+#[cfg(test)]
+pub fn parse_pytest_json(text: &str) -> BTreeMap<String, f64> {
+    parse_pytest_full(text).0
+}
+
+/// Means (ns) and spreads (stddev / mean): pytest-benchmark already runs
+/// each benchmark many rounds.
+pub fn parse_pytest_full(text: &str) -> (BTreeMap<String, f64>, BTreeMap<String, f64>) {
+    let v: serde_json::Value = serde_json::from_str(text).unwrap_or_default();
+    let mut mean = BTreeMap::new();
+    let mut spread = BTreeMap::new();
+    for b in v["benchmarks"].as_array().into_iter().flatten() {
+        let (Some(name), Some(m)) = (b["name"].as_str(), b["stats"]["mean"].as_f64()) else { continue };
+        mean.insert(name.to_string(), m * 1e9);
+        if let Some(sd) = b["stats"]["stddev"].as_f64().filter(|_| m > 0.0) {
+            spread.insert(name.to_string(), sd / m);
+        }
+    }
+    (mean, spread)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Verdict {
+    Slower,
+    Faster,
+    /// The change is within what the runs vary by.
+    Same,
+}
+
+/// Is `last` really different from `prev`? Only when the change is larger
+/// than both runs' spread (and at least 3%); with no spread known (single
+/// samples) at least 5%. Returns the change in % and the threshold used.
+pub fn verdict(prev: f64, prev_spread: Option<f64>, last: f64, last_spread: Option<f64>) -> (Verdict, f64, f64) {
+    let d = (last - prev) / prev * 100.0;
+    let noise = match (prev_spread, last_spread) {
+        (None, None) => 5.0,
+        (a, b) => ((a.unwrap_or(0.0) + b.unwrap_or(0.0)) * 100.0).max(3.0),
+    };
+    let v = if d > noise {
+        Verdict::Slower
+    } else if d < -noise {
+        Verdict::Faster
+    } else {
+        Verdict::Same
+    };
+    (v, d, noise)
+}
+
+/// Times each benchmark command is run (their median is kept).
+pub const REPEAT: usize = 5;
 
 pub fn load(root: &Path) -> Vec<Run> {
     std::fs::read_to_string(history_path(root))
@@ -222,27 +292,34 @@ impl View {
                             .filter_map(|(i, r)| r.results.get(name).map(|v| (i, *v)))
                             .collect();
                         let Some(&(_, last)) = series.last() else { continue };
+                        let prev_i = series.len().checked_sub(2).map(|i| series[i].0);
                         let prev = series.len().checked_sub(2).map(|i| series[i].1);
+                        let last_i = series[series.len() - 1].0;
+                        let spread_of = |i: usize| self.runs[i].spread.get(name).copied();
                         ui.horizontal(|ui| {
                             ui.vertical(|ui| {
                                 ui.set_width(260.0);
                                 ui.label(RichText::new(name).monospace().strong());
                                 ui.horizontal(|ui| {
                                     ui.label(RichText::new(fmt_ns(last)).color(p.text));
-                                    if let Some(prev) = prev.filter(|p| *p > 0.0) {
-                                        let d = (last - prev) / prev * 100.0;
-                                        let (c, word) = if d > 5.0 {
-                                            (p.error, "slower")
-                                        } else if d < -5.0 {
-                                            (p.success, "faster")
-                                        } else {
-                                            (p.text_faint, "same")
+                                    if let Some(sp) = spread_of(last_i) {
+                                        ui.label(
+                                            RichText::new(format!("±{:.1}%", sp * 100.0)).small().color(p.text_faint),
+                                        )
+                                        .on_hover_text("How much the repeated runs of this benchmark varied");
+                                    }
+                                    if let (Some(prev), Some(pi)) = (prev.filter(|p| *p > 0.0), prev_i) {
+                                        let (v, d, noise) = verdict(prev, spread_of(pi), last, spread_of(last_i));
+                                        let (c, word) = match v {
+                                            Verdict::Slower => (p.error, "slower"),
+                                            Verdict::Faster => (p.success, "faster"),
+                                            Verdict::Same => (p.text_faint, "within noise"),
                                         };
                                         ui.label(RichText::new(format!("{d:+.1}% {word}")).small().color(c))
-                                            .on_hover_text(
-                                            "Against the previous run. Timings vary between runs (other programs, CPU \
-                                             heat): trust a change that repeats, not a single one.",
-                                        );
+                                            .on_hover_text(format!(
+                                            "Against the previous run. Counted as a change only beyond ±{noise:.1}% \
+                                                 (how much the runs vary, at least 3%)."
+                                        ));
                                     }
                                 });
                             });
@@ -316,6 +393,22 @@ mod tests {
     }
 
     #[test]
+    fn repeated_samples_and_verdicts() {
+        let go = "BenchmarkSum-8 100 100 ns/op\nBenchmarkSum-8 100 110 ns/op\nBenchmarkSum-8 100 90 ns/op\n";
+        let (m, s) = summarize(parse_samples(go));
+        assert_eq!(m["Sum"], 100.0);
+        assert!((s["Sum"] - 0.1).abs() < 1e-9);
+        // +8% with ±10% runs: noise; +25%: slower; single samples need 5%.
+        assert_eq!(verdict(100.0, Some(0.1), 108.0, Some(0.05)).0, Verdict::Same);
+        assert_eq!(verdict(100.0, Some(0.1), 125.0, Some(0.05)).0, Verdict::Slower);
+        assert_eq!(verdict(100.0, None, 96.0, None).0, Verdict::Same);
+        assert_eq!(verdict(100.0, Some(0.001), 96.0, Some(0.001)).0, Verdict::Faster);
+        let js = r#"{"benchmarks":[{"name":"t","stats":{"mean":0.00001,"stddev":0.000001}}]}"#;
+        let (m, s) = parse_pytest_full(js);
+        assert!((m["t"] - 10000.0).abs() < 1e-6 && (s["t"] - 0.1).abs() < 1e-9);
+    }
+
+    #[test]
     fn history_round_trip() {
         let d = std::env::temp_dir().join(format!("zenith-bench-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
@@ -325,6 +418,7 @@ mod tests {
             subject: "s".into(),
             dirty: false,
             results: BTreeMap::from([("a".into(), 5.0)]),
+            spread: BTreeMap::new(),
         };
         append(&d, &run).unwrap();
         append(&d, &run).unwrap();
