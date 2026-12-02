@@ -406,6 +406,10 @@ pub struct ZenithApp {
     installed: HashMap<String, bool>,
     toasts: Vec<Toast>,
     notices: Vec<Notice>,
+    /// When `.zenith/run.toml` / `launch.toml` were last seen changed (and
+    /// when they were checked), so edits from outside — the AI agent
+    /// writing them — are picked up.
+    zenith_files_seen: (Instant, Vec<Option<std::time::SystemTime>>),
     unread: usize,
     show_notices: bool,
     dialog: Option<Dialog>,
@@ -564,6 +568,7 @@ impl ZenithApp {
             installed,
             toasts: vec![],
             notices: vec![],
+            zenith_files_seen: (Instant::now(), vec![]),
             unread: 0,
             show_notices: false,
             dialog: None,
@@ -8804,6 +8809,16 @@ impl ZenithApp {
                 .color(p.text_dim)
                 .small(),
             );
+            if let Some(ws) = self.workspace.clone() {
+                if ui
+                    .button("✳ Set up with AI")
+                    .on_hover_text("The AI agent writes .zenith/run.toml for this project")
+                    .clicked()
+                {
+                    self.runs.configs = None;
+                    self.send_to_agent(crate::project_setup::ai_prompt(&ws), true, None);
+                }
+            }
         } else {
             let sel = self.runs.selected.min(configs.len() - 1);
             let mut new_sel = sel;
@@ -9261,6 +9276,27 @@ impl ZenithApp {
             self.debug_configs = Some(crate::debug::configurations(self.workspace.as_deref(), active.as_deref()));
         }
         self.debug_configs.clone().unwrap_or_default()
+    }
+
+    /// Reload run and debug configurations when their files change on disk.
+    fn check_zenith_files(&mut self) {
+        if self.zenith_files_seen.0.elapsed() < Duration::from_secs(1) {
+            return;
+        }
+        let Some(ws) = self.workspace.clone() else { return };
+        let now: Vec<_> = [crate::run::config_path(&ws), crate::debug::launch_file(&ws)]
+            .iter()
+            .map(|p| std::fs::metadata(p).and_then(|m| m.modified()).ok())
+            .collect();
+        let before = std::mem::replace(&mut self.zenith_files_seen, (Instant::now(), now.clone())).1;
+        if !before.is_empty() && before != now {
+            if before[0] != now[0] {
+                self.runs.configs = None;
+            }
+            if before[1] != now[1] {
+                self.debug_configs = None;
+            }
+        }
     }
 
     fn start_debugging(&mut self) {
@@ -9982,6 +10018,7 @@ impl ZenithApp {
             self.poll_profiles();
         }
         self.poll_runs();
+        self.check_zenith_files();
         if self.style_dirty {
             theme::apply_style(ctx, &self.colors, self.settings.ui_font_size);
             self.style_dirty = false;
@@ -10400,6 +10437,13 @@ impl ZenithApp {
                         }
                     }
                     self.show_project_setup = false;
+                }
+                Some(crate::project_setup::Action::AskAi(prompt)) => {
+                    self.show_project_setup = false;
+                    // Read the files again once the agent wrote them.
+                    self.runs.configs = None;
+                    self.debug_configs = None;
+                    self.send_to_agent(prompt, true, None);
                 }
                 Some(crate::project_setup::Action::AddIgnores) => {
                     if let Err(e) = crate::project_setup::add_ignores(&root) {

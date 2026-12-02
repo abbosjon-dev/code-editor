@@ -124,6 +124,43 @@ pub enum Action {
     /// Open (creating it from its template when missing).
     Open(Kind),
     AddIgnores,
+    /// Ask the AI agent to write the run / debug setup (the prompt).
+    AskAi(String),
+}
+
+/// A prompt for the agent to write `.zenith/run.toml` and `launch.toml`:
+/// the formats (their templates), what is there now, and what Zenith
+/// already detects, so it only adds what's missing.
+pub fn ai_prompt(root: &Path) -> String {
+    let mut s = String::from(
+        "Set up how to run and debug this project in the Zenith editor. Look at the project (build files, \
+         package.json scripts, READMEs, Makefiles, docker compose, CI config) and write or update:\n\
+         - .zenith/run.toml: the commands to run it (dev servers, the app, workers, tests), with cwd for \
+         subfolders, url for web servers, env_file when the project uses .env files, and a [[compound]] that \
+         starts the parts that run together (e.g. backend + frontend).\n\
+         - .zenith/launch.toml: debug configurations for the languages used.\n\
+         Rules: TOML in exactly the formats below; keep entries that are already there unless they are wrong; \
+         no secrets in these files (they are committed) — use env files instead; don't repeat what Zenith \
+         already detects (listed below) unless it needs different arguments. Say briefly what you added.\n\n",
+    );
+    s.push_str(&format!("Format of run.toml:\n```toml\n{}```\n\n", crate::run::TEMPLATE));
+    s.push_str(&format!("Format of launch.toml:\n```toml\n{}```\n\n", crate::debug::LAUNCH_TEMPLATE));
+    for k in [Kind::Run, Kind::Launch] {
+        match std::fs::read_to_string(k.path(root)) {
+            Ok(t) => s.push_str(&format!("Current .zenith/{}:\n```toml\n{}\n```\n\n", k.file(), t.trim_end())),
+            Err(_) => s.push_str(&format!(".zenith/{} doesn't exist yet.\n\n", k.file())),
+        }
+    }
+    let detected: Vec<String> =
+        crate::run::detect(root).iter().map(|c| format!("- {}: `{}`", c.name, c.command)).collect();
+    if !detected.is_empty() {
+        s.push_str(&format!("Already detected by Zenith (no need to add):\n{}\n", detected.join("\n")));
+    }
+    let langs = crate::tools::languages(root);
+    if !langs.is_empty() {
+        s.push_str(&format!("Languages found: {}.\n", langs.join(", ")));
+    }
+    s
 }
 
 pub fn ui(ctx: &egui::Context, p: &Palette, root: &Path, open: &mut bool) -> Option<Action> {
@@ -172,6 +209,14 @@ pub fn ui(ctx: &egui::Context, p: &Palette, root: &Path, open: &mut bool) -> Opt
                     ui.end_row();
                 }
             });
+            ui.add_space(6.0);
+            if ui
+                .button("✳ Set up run & debug with AI")
+                .on_hover_text("The AI agent reads the project and writes run.toml and launch.toml for it")
+                .clicked()
+            {
+                action = Some(Action::AskAi(ai_prompt(root)));
+            }
             ui.add_space(8.0);
             let missing = missing_ignores(root);
             if !missing.is_empty() && root.join(".git").exists() {
@@ -223,6 +268,9 @@ mod tests {
         assert!(matches!(status(Kind::Settings, &d), Status::Error(e) if e.contains("shell")));
         std::fs::write(d.join(".gitignore"), "target").unwrap();
         assert_eq!(missing_ignores(&d), IGNORE);
+        let prompt = ai_prompt(&d);
+        assert!(prompt.contains("Current .zenith/run.toml") && prompt.contains("Current .zenith/launch.toml"));
+        assert!(prompt.contains("[[compound]]") && prompt.contains("no secrets"));
         add_ignores(&d).unwrap();
         assert!(missing_ignores(&d).is_empty());
         assert!(std::fs::read_to_string(d.join(".gitignore")).unwrap().starts_with("target\n"));
