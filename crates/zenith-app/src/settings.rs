@@ -63,6 +63,8 @@ pub struct Settings {
     pub review_external_changes: bool,
     /// Format files with the language server when saving.
     pub format_on_save: bool,
+    /// Run the project's checks (format, lint, tests) before committing; commit only when they pass.
+    pub checks_before_commit: bool,
     /// Reopen terminals and AI agents (continuing their last conversation when supported) on startup.
     pub restore_terminals: bool,
     /// Extra / overridden language servers (same `name` overrides a built-in).
@@ -105,6 +107,7 @@ impl Default for Settings {
             lsp_enabled: true,
             review_external_changes: true,
             format_on_save: false,
+            checks_before_commit: false,
             restore_terminals: true,
             language_servers: vec![],
         }

@@ -78,6 +78,14 @@ struct Toast {
 
 /// An entry of the notifications list (toasts and finished runs).
 #[derive(Clone)]
+enum ChecksAction {
+    Run,
+    Stop,
+    Show(usize),
+    Fix,
+    CommitAnyway,
+}
+
 struct Notice {
     text: String,
     level: NotifyLevel,
@@ -406,6 +414,12 @@ pub struct ZenithApp {
     installed: HashMap<String, bool>,
     toasts: Vec<Toast>,
     notices: Vec<Notice>,
+    /// Checks before commit (running or the last finished).
+    checks: Option<crate::checks::Runner>,
+    /// The check whose output window is open.
+    check_output: Option<usize>,
+    /// "Commit anyway": the next commit doesn't wait for checks.
+    commit_skip_checks: bool,
     /// When `.zenith/run.toml` / `launch.toml` were last seen changed (and
     /// when they were checked), so edits from outside — the AI agent
     /// writing them — are picked up.
@@ -568,6 +582,9 @@ impl ZenithApp {
             installed,
             toasts: vec![],
             notices: vec![],
+            checks: None,
+            check_output: None,
+            commit_skip_checks: false,
             zenith_files_seen: (Instant::now(), vec![]),
             unread: 0,
             show_notices: false,
@@ -2349,6 +2366,7 @@ impl ZenithApp {
                     }
                 }
             }
+            Cmd::RunChecks => self.start_checks(None),
             Cmd::RunBenchmarks => {
                 let Some(ws) = self.workspace.clone() else { return };
                 if self.remote.is_some() {
@@ -4014,13 +4032,23 @@ impl ZenithApp {
                 op_done = true;
             }
         });
+        let mut checks_then_commit = None;
         if commit && !self.commit_message.trim().is_empty() {
-            let r = g.commit(self.commit_message.trim());
-            if r.is_ok() {
-                self.commit_message.clear();
+            if self.settings.checks_before_commit && !self.commit_skip_checks {
+                // Committed by poll_checks when they all pass.
+                checks_then_commit = Some(self.commit_message.trim().to_string());
+                commit = false;
+            } else {
+                self.commit_skip_checks = false;
+                let r = g.commit(self.commit_message.trim());
+                if r.is_ok() {
+                    self.commit_message.clear();
+                }
+                result = Some(r);
             }
-            result = Some(r);
         }
+        ui.add_space(4.0);
+        let checks_action = Self::checks_ui(ui, p, self.checks.as_ref(), self.settings.checks_before_commit);
         ui.add_space(6.0);
 
         let mut open = None;
@@ -4156,6 +4184,34 @@ impl ZenithApp {
                 }
             }
         }
+        if let Some(msg) = checks_then_commit {
+            self.start_checks(Some(msg));
+        }
+        match checks_action {
+            Some(ChecksAction::Run) => self.start_checks(None),
+            Some(ChecksAction::Stop) => {
+                if let Some(r) = &mut self.checks {
+                    r.cancel();
+                    r.then_commit = None;
+                }
+            }
+            Some(ChecksAction::Show(i)) => self.check_output = Some(i),
+            Some(ChecksAction::Fix) => self.fix_checks_with_ai(),
+            Some(ChecksAction::CommitAnyway) if !self.commit_message.trim().is_empty() => {
+                let msg = self.commit_message.trim().to_string();
+                match self.git.as_mut().map(|g| g.commit(&msg)) {
+                    Some(Ok(_)) => {
+                        self.commit_message.clear();
+                        self.checks = None;
+                        self.reload_git_bases();
+                    }
+                    Some(Err(e)) => self.toast(e, NotifyLevel::Error),
+                    None => {}
+                }
+            }
+            Some(ChecksAction::CommitAnyway) => self.toast("Write a commit message first", NotifyLevel::Info),
+            None => {}
+        }
         if ai_commit {
             let msg = if self.commit_message.trim().is_empty() {
                 String::new()
@@ -4250,6 +4306,12 @@ impl ZenithApp {
                 if !list.iter().any(|d| d.range.start.line == pr.line && d.severity == pr.severity) {
                     list.push(pr.diagnostic(&format!("run: {}", r.config.name)));
                 }
+            }
+        }
+        for (name, pr) in self.checks.iter().flat_map(|c| &c.problems) {
+            let list = all.entry(pr.path.clone()).or_default();
+            if !list.iter().any(|d| d.range.start.line == pr.line && d.severity == pr.severity) {
+                list.push(pr.diagnostic(&format!("check: {name}")));
             }
         }
         all
@@ -4599,6 +4661,7 @@ impl ZenithApp {
                 item(ui, Cmd::ToggleCoverage, "Show / Hide Coverage");
                 item(ui, Cmd::CoverageOfChanges, "Coverage of Changes…");
                 item(ui, Cmd::RunBenchmarks, "Run Benchmarks");
+                item(ui, Cmd::RunChecks, "Run Checks (before commit)");
                 item(ui, Cmd::ShowBenchmarks, "Benchmark History…");
                 item(ui, Cmd::NewHttpRequest, "New HTTP Request File");
                 item(ui, Cmd::SendHttpRequest, "Send HTTP Request");
@@ -9278,6 +9341,240 @@ impl ZenithApp {
         self.debug_configs.clone().unwrap_or_default()
     }
 
+    /// Start the checks of the Source Control repository; with a message,
+    /// commit it when they all pass.
+    fn start_checks(&mut self, then_commit: Option<String>) {
+        if self.checks.as_ref().is_some_and(|c| !c.finished()) {
+            self.toast("Checks are already running", NotifyLevel::Info);
+            return;
+        }
+        if self.remote.is_some() {
+            self.toast("Checks run for folders on this computer", NotifyLevel::Info);
+            return;
+        }
+        let Some(root) = self.roots().get(self.scm_repo).cloned() else {
+            self.toast("Open a folder first", NotifyLevel::Info);
+            return;
+        };
+        // Check what will be committed: unsaved edits would be missed.
+        for i in 0..self.docs.len() {
+            if self.docs[i].buffer.is_dirty() {
+                self.save_doc(i, false);
+            }
+        }
+        let (checks, err) = crate::checks::load(&root);
+        if let Some(e) = err {
+            self.toast(e, NotifyLevel::Warning);
+        }
+        if checks.is_empty() {
+            self.toast("No checks found: add [[check]] entries to .zenith/run.toml", NotifyLevel::Warning);
+            if let Some(msg) = then_commit {
+                // Nothing to wait for.
+                let r = self.with_repo(self.scm_repo, |app| app.git.as_mut().map(|g| g.commit(&msg)));
+                if let Some(Ok(_)) = r {
+                    self.commit_message.clear();
+                    self.reload_git_bases();
+                }
+            }
+            return;
+        }
+        self.check_output = None;
+        self.checks = Some(crate::checks::Runner::start(root, checks, then_commit));
+        self.sidebar = SidebarView::Git;
+        self.show_sidebar = true;
+    }
+
+    fn poll_checks(&mut self, ctx: &egui::Context) {
+        let Some(r) = &mut self.checks else { return };
+        if !r.finished() {
+            ctx.request_repaint_after(Duration::from_millis(250));
+            return;
+        }
+        if r.reported {
+            return;
+        }
+        r.reported = true;
+        r.collect_problems();
+        let (passed, failed, total) = r.counts();
+        let secs = r.started.elapsed().as_secs();
+        let failed_names: Vec<String> = r
+            .snapshot()
+            .into_iter()
+            .filter(|o| o.state == crate::checks::State::Failed)
+            .map(|o| o.check.name)
+            .collect();
+        let then_commit = r.then_commit.take();
+        let root = r.root.clone();
+        if failed > 0 {
+            let what = failed_names.join(", ");
+            let text = if then_commit.is_some() {
+                format!("✗ Not committed: {failed} of {total} checks failed ({what})")
+            } else {
+                format!("✗ {failed} of {total} checks failed ({what})")
+            };
+            self.notify(text, NotifyLevel::Error, None);
+        } else if passed < total {
+            self.notify("Checks stopped".into(), NotifyLevel::Info, None);
+        } else if let Some(msg) = then_commit {
+            let i = self.roots().iter().position(|x| *x == root).unwrap_or(0);
+            let r = self.with_repo(i, |app| app.git.as_mut().map(|g| g.commit(&msg)));
+            match r {
+                Some(Ok(_)) => {
+                    if self.commit_message.trim() == msg {
+                        self.commit_message.clear();
+                    }
+                    self.reload_git_bases();
+                    self.notify(format!("✓ {total} checks passed ({secs}s) — committed"), NotifyLevel::Info, None);
+                }
+                Some(Err(e)) => self.notify(e, NotifyLevel::Error, None),
+                None => {}
+            }
+        } else {
+            self.notify(format!("✓ {total} checks passed ({secs}s)"), NotifyLevel::Info, None);
+        }
+    }
+
+    fn fix_checks_with_ai(&mut self) {
+        let Some(r) = &self.checks else { return };
+        let failed: Vec<_> = r.snapshot().into_iter().filter(|o| o.state == crate::checks::State::Failed).collect();
+        if failed.is_empty() {
+            return;
+        }
+        self.send_to_agent(crate::checks::fix_prompt(&failed), true, None);
+    }
+
+    /// The checks section of Source Control.
+    fn checks_ui(
+        ui: &mut egui::Ui,
+        p: &Palette,
+        runner: Option<&crate::checks::Runner>,
+        before_commit: bool,
+    ) -> Option<ChecksAction> {
+        use crate::checks::State;
+        let mut action = None;
+        let results = runner.map(|r| r.snapshot()).unwrap_or_default();
+        let running = runner.is_some_and(|r| !r.finished());
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("CHECKS").size(11.0).color(p.text_dim).strong());
+            if before_commit {
+                ui.label(RichText::new("before commit").size(10.5).color(p.text_faint))
+                    .on_hover_text("Commits wait for the checks and are made when they pass (Settings)");
+            }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if running {
+                    if ui.small_button("■ Stop").clicked() {
+                        action = Some(ChecksAction::Stop);
+                    }
+                } else if ui
+                    .small_button("▶ Run checks")
+                    .on_hover_text("Format, lint and tests for this repository (or .zenith/run.toml's [[check]])")
+                    .clicked()
+                {
+                    action = Some(ChecksAction::Run);
+                }
+            });
+        });
+        if let Some(r) = runner.filter(|_| running) {
+            if let Some(msg) = &r.then_commit {
+                let first = msg.lines().next().unwrap_or("");
+                ui.label(RichText::new(format!("Commits \"{first}\" when they pass")).size(10.5).color(p.text_faint));
+            }
+        }
+        for (i, o) in results.iter().enumerate() {
+            let (icon, color) = match o.state {
+                State::Waiting => ("○", p.text_faint),
+                State::Running => ("◌", p.accent),
+                State::Passed => ("✓", p.success),
+                State::Failed => ("✗", p.error),
+                State::Cancelled => ("–", p.text_faint),
+            };
+            let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 20.0), Sense::click());
+            if resp.hovered() {
+                ui.painter().rect_filled(rect, 4.0, p.bg_hover);
+            }
+            let y = rect.center().y;
+            let font = egui::FontId::proportional(12.5);
+            ui.painter().text(egui::pos2(rect.left() + 6.0, y), egui::Align2::LEFT_CENTER, icon, font.clone(), color);
+            ui.painter().text(
+                egui::pos2(rect.left() + 24.0, y),
+                egui::Align2::LEFT_CENTER,
+                &o.check.name,
+                font.clone(),
+                if o.state == State::Failed { p.error } else { p.text },
+            );
+            let right = match o.state {
+                State::Running => "running…".to_string(),
+                State::Passed | State::Failed => format!("{:.1}s", o.secs),
+                _ => String::new(),
+            };
+            ui.painter().text(
+                egui::pos2(rect.right() - 6.0, y),
+                egui::Align2::RIGHT_CENTER,
+                right,
+                egui::FontId::proportional(11.0),
+                p.text_faint,
+            );
+            let resp = resp.on_hover_text(format!("{}\nClick to see the output", o.check.command));
+            if resp.clicked() && o.state != State::Waiting {
+                action = Some(ChecksAction::Show(i));
+            }
+        }
+        let failed = results.iter().filter(|o| o.state == State::Failed).count();
+        if !running && failed > 0 {
+            ui.horizontal(|ui| {
+                if ui.small_button("✳ Fix with AI").on_hover_text("Send the failures to your AI agent").clicked() {
+                    action = Some(ChecksAction::Fix);
+                }
+                if before_commit
+                    && ui.small_button("Commit anyway").on_hover_text("Commit without passing checks").clicked()
+                {
+                    action = Some(ChecksAction::CommitAnyway);
+                }
+            });
+        }
+        action
+    }
+
+    fn check_output_window(&mut self, ctx: &egui::Context, p: &Palette) {
+        let Some(i) = self.check_output else { return };
+        let Some(o) = self.checks.as_ref().and_then(|r| r.snapshot().into_iter().nth(i)) else {
+            self.check_output = None;
+            return;
+        };
+        let mut open = true;
+        let mut fix = false;
+        egui::Window::new(format!("Check: {}", o.check.name))
+            .id(egui::Id::new("zenith-check-output"))
+            .open(&mut open)
+            .default_size([760.0, 460.0])
+            .collapsible(false)
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(&o.check.command).monospace().color(p.text_dim));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if o.state == crate::checks::State::Failed && ui.button("✳ Fix with AI").clicked() {
+                            fix = true;
+                        }
+                        if ui.button("Copy").clicked() {
+                            ui.ctx().copy_text(o.output.clone());
+                        }
+                    });
+                });
+                ui.separator();
+                egui::ScrollArea::both().auto_shrink([false, false]).stick_to_bottom(true).show(ui, |ui| {
+                    let text = if o.output.trim().is_empty() { "(no output)" } else { o.output.as_str() };
+                    ui.label(RichText::new(text).monospace().size(12.0));
+                });
+            });
+        if !open {
+            self.check_output = None;
+        }
+        if fix {
+            self.check_output = None;
+            self.fix_checks_with_ai();
+        }
+    }
+
     /// Reload run and debug configurations when their files change on disk.
     fn check_zenith_files(&mut self) {
         if self.zenith_files_seen.0.elapsed() < Duration::from_secs(1) {
@@ -9972,6 +10269,7 @@ impl eframe::App for ZenithApp {
             || self.show_tools
             || self.bench_view.is_some()
             || self.show_notices
+            || self.check_output.is_some()
             || self.changes_cov.is_some()
             || self.line_history.is_some()
             || self.profile_view.is_some()
@@ -10019,6 +10317,7 @@ impl ZenithApp {
         }
         self.poll_runs();
         self.check_zenith_files();
+        self.poll_checks(ctx);
         if self.style_dirty {
             theme::apply_style(ctx, &self.colors, self.settings.ui_font_size);
             self.style_dirty = false;
@@ -10515,6 +10814,7 @@ impl ZenithApp {
             }
         }
         self.notices_window(ctx);
+        self.check_output_window(ctx, &p);
         self.toasts_ui(ctx);
 
         // Agents may edit files on disk; poll for external changes now and then.

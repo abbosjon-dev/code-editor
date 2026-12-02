@@ -158,6 +158,13 @@ pub const TEMPLATE: &str = r#"# Run configurations for Zenith (Run and Debug pan
 # [[compound]]
 # name = "Full stack"
 # runs = ["API", "Web: dev server"]
+
+# Checks run before a commit (Source Control → Run checks). Without any,
+# formatting, lint and tests are detected from the languages:
+# [[check]]
+# name = "Lint"
+# command = "npm run lint"
+# cwd = "frontend"
 "#;
 
 /// Configurations for the folder: run.toml's first, then detected ones.

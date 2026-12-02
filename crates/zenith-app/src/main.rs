@@ -5,6 +5,7 @@ mod app;
 mod backup;
 mod bench;
 mod changeset;
+mod checks;
 mod commands;
 mod compare;
 mod conflicts;

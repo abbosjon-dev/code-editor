@@ -267,6 +267,12 @@ fn editor(ui: &mut egui::Ui, s: &mut Settings, c: &mut Changes) {
     c.any |= checkbox(ui, &mut s.format_on_save, "Format on save", "Uses the language server");
     c.any |= checkbox(
         ui,
+        &mut s.checks_before_commit,
+        "Run checks before commit",
+        "Format, lint and tests (or run.toml's [[check]]); the commit is made when they pass",
+    );
+    c.any |= checkbox(
+        ui,
         &mut s.flutter_hot_reload_on_save,
         "Flutter: hot reload on save",
         "Apply saved Dart changes to running Flutter apps",
