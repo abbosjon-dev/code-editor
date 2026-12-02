@@ -258,9 +258,20 @@ Tarmoqdagi (`192.168…`) URL yonidagi **▦** — telefonda ochish uchun QR kod
   macOS / Windows'da **samply** (Firefox Profiler brauzerda ochiladi, `cargo install samply`).
 - **Project setup** — *Run → Project Setup…*: `.zenith/` dagi run.toml, launch.toml, databases.toml, settings.toml holati
   (bor/yo'q, nechta konfiguratsiya, xatolar), shablondan yaratish, profillarni `.gitignore`ga qo'shish.
+  **✳ Set up run & debug with AI** — agent loyihani o'qib, `run.toml` va `launch.toml`ni yozadi (formatlar, hozirgi
+  fayllar va Zenith o'zi topganlari promptda). Run paneli bo'sh bo'lsa, o'sha yerda ham *Set up with AI* bor. Bu fayllar
+  diskda o'zgarsa (agent yoki qo'lda), Run va Debug konfiguratsiyalari darhol qayta o'qiladi.
+- **Commitdan oldin tekshiruvlar** — Source Control'dagi **CHECKS**: formatlash, lint va testlar tildan aniqlanadi (cargo
+  fmt/clippy/test, npm/pnpm/yarn/bun `lint`/`typecheck`/`test`, ruff/pytest, `go vet`/`go test`, `flutter analyze/test`)
+  yoki `run.toml`dagi `[[check]]` yozuvlaridan olinadi. Ular fonda ketma-ket ishlaydi; har biri ustiga bosish — chiqishi,
+  xatolari Problems'da, **✳ Fix with AI** — muvaffaqiyatsizlarini agentga yuboradi. Sozlamalarda *Run checks before
+  commit* yoqilsa, **Commit** tekshiruvlarni kutadi va hammasi o'tsagina commit qiladi (*Commit anyway* — baribir).
+- **Bildirishnomalar** — status bar'dagi 🔔: barcha xabarlar (Run tugadi / xato bilan tugadi, exit kodi, tekshiruvlar,
+  xatolar) vaqti bilan bitta ro'yxatda, o'qilmaganlar soni eng jiddiy darajasi rangida; *Show output* — o'sha Run tabiga.
 - **Benchmark tarixi** — *Testing: Run Benchmarks* (cargo bench / criterion, `go test -bench`, pytest-benchmark): natijalar
   commit bilan `.zenith/benchmarks.jsonl`ga yoziladi; *Benchmark History…* har benchmark grafigi, oxirgi qiymat va
-  oldingisiga nisbatan o'zgarish (bitta o'lchovdagi farq shovqin bo'lishi mumkin — takrorlanganiga ishoning).
+  oldingisiga nisbatan o'zgarish. Har benchmark bir necha marta o'lchanadi (cargo bench ×3, `go test -count=5`, pytest
+  stddev), median va tarqalish (±%) saqlanadi; farq shovqindan katta bo'lsagina "slower / faster", aks holda "within noise".
 - **Project tools** — papka ochilganda loyiha tillari uchun kerakli vositalar tekshiriladi (kompilyator/SDK, til serveri,
   debugger, coverage, profiler); zarur biri yo'q bo'lsa ogohlantiradi. *Run → Project Tools…*: ✓ / yo'q / "PATH'da emas",
   **Install** shu OS buyrug'ini (brew / winget / apt, rustup, pip, npm, go install) terminalda ishga tushiradi.

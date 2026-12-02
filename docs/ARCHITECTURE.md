@@ -118,3 +118,6 @@ uchun O(n²) hisob).
 - [x] Qator tarixi (`git log -L`), test coverage gutter'da, profiler va flame graph, AI'ga kontekst yuborish (DB/HTTP/Docker/Run)
 - [x] O'zgarishlar coverage'i, profillarni solishtirish, samply (macOS/Windows), Project setup oynasi
 - [x] Benchmark tarixi, Project tools (vositalarni tekshirish/o'rnatish), profilni AI bilan tahlil, multi-root Run
+- [x] Benchmark'larni takroriy o'lchash (median ± tarqalish, shovqinni hisobga olgan xulosa), bildirishnomalar markazi
+- [x] AI bilan run/debug sozlash (`run.toml` / `launch.toml`), `.zenith` fayllari diskda o'zgarsa qayta yuklash
+- [x] Commitdan oldin tekshiruvlar (`checks.rs`: aniqlash yoki `[[check]]`, fonda ishga tushirish, Problems, commitni to'xtatish)
