@@ -320,6 +320,13 @@ impl Terminal {
     pub fn kill(&mut self) {
         let _ = self.child.kill();
     }
+
+    /// How the program ended (`None` while it runs): success, and its exit
+    /// code.
+    pub fn exit_status(&mut self) -> Option<(bool, u32)> {
+        let st = self.child.try_wait().ok()??;
+        Some((st.success(), st.exit_code()))
+    }
 }
 
 impl Drop for Terminal {

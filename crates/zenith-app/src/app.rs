@@ -76,6 +76,16 @@ struct Toast {
     until: Instant,
 }
 
+/// An entry of the notifications list (toasts and finished runs).
+#[derive(Clone)]
+struct Notice {
+    text: String,
+    level: NotifyLevel,
+    at: std::time::SystemTime,
+    /// The run's terminal tab, to show its output.
+    tab: Option<u64>,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum TabMenu {
     Close,
@@ -182,6 +192,8 @@ struct RunSession {
     problems: Vec<crate::run_problems::Problem>,
     /// The output was read after the process ended.
     final_scan: bool,
+    /// Its end was reported (notifications), or it was stopped on purpose.
+    reported: bool,
     /// Flutter device it runs on.
     device: Option<String>,
     /// When it was (re)started: build outputs newer than this are its own.
@@ -393,6 +405,9 @@ pub struct ZenithApp {
     agents: Vec<AgentProfile>,
     installed: HashMap<String, bool>,
     toasts: Vec<Toast>,
+    notices: Vec<Notice>,
+    unread: usize,
+    show_notices: bool,
     dialog: Option<Dialog>,
     search: SearchPanel,
     cursor_epoch: f64,
@@ -548,6 +563,9 @@ impl ZenithApp {
             agents,
             installed,
             toasts: vec![],
+            notices: vec![],
+            unread: 0,
+            show_notices: false,
             dialog: None,
             search: SearchPanel::default(),
             cursor_epoch: 0.0,
@@ -861,8 +879,25 @@ impl ZenithApp {
     }
 
     fn toast(&mut self, text: impl Into<String>, level: NotifyLevel) {
+        let text = text.into();
         let secs = if level == NotifyLevel::Error { 8 } else { 4 };
-        self.toasts.push(Toast { text: text.into(), level, until: Instant::now() + Duration::from_secs(secs) });
+        self.notify(text.clone(), level, None);
+        self.toasts.push(Toast { text, level, until: Instant::now() + Duration::from_secs(secs) });
+    }
+
+    /// Keep a notification in the list (bell in the status bar).
+    fn notify(&mut self, text: String, level: NotifyLevel, tab: Option<u64>) {
+        // The same message again right away: once is enough.
+        if self.notices.last().is_some_and(|n| n.text == text && n.at.elapsed().is_ok_and(|e| e.as_secs() < 3)) {
+            return;
+        }
+        self.notices.push(Notice { text, level, at: std::time::SystemTime::now(), tab });
+        if self.notices.len() > 200 {
+            self.notices.remove(0);
+        }
+        if !self.show_notices {
+            self.unread += 1;
+        }
     }
 
     // ------------------------------------------------------------------
@@ -6202,6 +6237,20 @@ impl ZenithApp {
                     cmd = Some(Cmd::GitSwitchBranch);
                 }
             }
+            {
+                let label = if self.unread > 0 { format!("🔔 {}", self.unread) } else { "🔔".into() };
+                let color = match self.notices.iter().rev().take(self.unread).map(|n| n.level).max_by_key(|l| *l as u8) {
+                    Some(NotifyLevel::Error) => p.error,
+                    Some(NotifyLevel::Warning) => p.warning,
+                    Some(_) => p.accent,
+                    None => p.text_dim,
+                };
+                let r = ui.add(egui::Label::new(RichText::new(label).size(12.0).color(color)).sense(Sense::click()));
+                if r.on_hover_text("Notifications").clicked() {
+                    self.show_notices = !self.show_notices;
+                    self.unread = 0;
+                }
+            }
             if self.show_coverage {
                 let path = self.docs.get(self.active).and_then(|d| d.path()).map(|p| p.canonicalize().unwrap_or(p.to_path_buf()));
                 if let Some((c, t)) = path.and_then(|p| self.coverage.summary(&p)).filter(|(_, t)| *t > 0) {
@@ -7746,6 +7795,7 @@ impl ZenithApp {
             self.runs.sessions[i].expo_urls.clear();
             self.runs.sessions[i].problems.clear();
             self.runs.sessions[i].final_scan = false;
+            self.runs.sessions[i].reported = false;
             self.runs.sessions[i].forwards.clear();
             if let Some(pos) = self.bottom.tabs.iter().position(|t| t.id == tab) {
                 let waker = self.waker.clone();
@@ -7779,6 +7829,7 @@ impl ZenithApp {
             expo_urls: vec![],
             problems: vec![],
             final_scan: false,
+            reported: false,
             device: device.clone(),
             started: std::time::SystemTime::now(),
             group: self.runs.group.clone(),
@@ -7793,6 +7844,7 @@ impl ZenithApp {
     }
 
     fn stop_run(&mut self, i: usize) {
+        self.runs.sessions[i].reported = true;
         let tab = self.runs.sessions[i].tab;
         if let Some(t) = self.bottom.tabs.iter_mut().find(|t| t.id == tab) {
             if let Some(term) = &mut t.term {
@@ -7826,6 +7878,27 @@ impl ZenithApp {
     /// Forget closed tabs; look for URLs in the output; forward their ports
     /// from the SSH host.
     fn poll_runs(&mut self) {
+        // Runs that ended by themselves: say how (notifications list).
+        let mut ended = vec![];
+        for r in self.runs.sessions.iter_mut().filter(|r| !r.reported) {
+            let Some(t) = self.bottom.tabs.iter_mut().find(|t| t.id == r.tab) else { continue };
+            let Some(term) = t.term.as_mut() else { continue };
+            if term.is_alive() {
+                continue;
+            }
+            r.reported = true;
+            let st = term.exit_status();
+            ended.push((r.config.name.clone(), r.tab, st, r.problems.len()));
+        }
+        for (name, tab, st, problems) in ended {
+            let (text, level) = match st {
+                Some((true, _)) if problems == 0 => (format!("✓ {name} finished"), NotifyLevel::Info),
+                Some((true, _)) => (format!("{name} finished with {problems} problem(s)"), NotifyLevel::Warning),
+                Some((false, code)) => (format!("✗ {name} failed (exit code {code})"), NotifyLevel::Error),
+                None => (format!("{name} ended"), NotifyLevel::Info),
+            };
+            self.notify(text, level, Some(tab));
+        }
         for i in std::mem::take(&mut self.runs.restart_due) {
             if let Some(r) = self.runs.sessions.get(i) {
                 let (c, d) = (r.config.clone(), r.device.clone());
@@ -9699,6 +9772,86 @@ impl ZenithApp {
         }
     }
 
+    fn notices_window(&mut self, ctx: &egui::Context) {
+        if !self.show_notices {
+            return;
+        }
+        let p = self.colors.clone();
+        let mut open = true;
+        let mut show_tab: Option<u64> = None;
+        let mut clear = false;
+        let screen = ctx.screen_rect();
+        egui::Window::new("Notifications")
+            .id(egui::Id::new("zenith-notices"))
+            .open(&mut open)
+            .default_size(egui::vec2(440.0, 380.0))
+            .default_pos(egui::pos2(screen.max.x - 460.0, screen.max.y - 430.0))
+            .collapsible(false)
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(format!("{} notification(s)", self.notices.len())).small().color(p.text_dim),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if !self.notices.is_empty() && ui.small_button("Clear all").clicked() {
+                            clear = true;
+                        }
+                    });
+                });
+                ui.separator();
+                if self.notices.is_empty() {
+                    ui.label(
+                        RichText::new("Nothing yet. Finished runs, builds and messages show up here.")
+                            .color(p.text_dim),
+                    );
+                    return;
+                }
+                let alive: Vec<u64> = self.bottom.tabs.iter().map(|t| t.id).collect();
+                egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+                    for n in self.notices.iter().rev() {
+                        ui.horizontal(|ui| {
+                            let color = match n.level {
+                                NotifyLevel::Info => p.accent,
+                                NotifyLevel::Warning => p.warning,
+                                NotifyLevel::Error => p.error,
+                            };
+                            ui.label(RichText::new("●").color(color));
+                            ui.vertical(|ui| {
+                                ui.add(egui::Label::new(&n.text).wrap());
+                                ui.horizontal(|ui| {
+                                    let ago = n.at.elapsed().map_or(0, |d| d.as_secs() as i64);
+                                    let now = std::time::SystemTime::now()
+                                        .duration_since(std::time::UNIX_EPOCH)
+                                        .map_or(0, |d| d.as_secs() as i64);
+                                    ui.label(
+                                        RichText::new(crate::git::relative_time(now - ago, now))
+                                            .small()
+                                            .color(p.text_faint),
+                                    );
+                                    if let Some(tab) = n.tab.filter(|t| alive.contains(t)) {
+                                        if ui.small_button("Show output").clicked() {
+                                            show_tab = Some(tab);
+                                        }
+                                    }
+                                });
+                            });
+                        });
+                        ui.add_space(4.0);
+                    }
+                });
+            });
+        self.show_notices = open;
+        if clear {
+            self.notices.clear();
+        }
+        if let Some(tab) = show_tab {
+            if let Some(pos) = self.bottom.tabs.iter().position(|t| t.id == tab) {
+                self.bottom.active = pos;
+                self.show_terminal = true;
+            }
+        }
+    }
+
     fn toasts_ui(&mut self, ctx: &egui::Context) {
         let now = Instant::now();
         self.toasts.retain(|t| t.until > now);
@@ -9782,6 +9935,7 @@ impl eframe::App for ZenithApp {
             || self.show_project_setup
             || self.show_tools
             || self.bench_view.is_some()
+            || self.show_notices
             || self.changes_cov.is_some()
             || self.line_history.is_some()
             || self.profile_view.is_some()
@@ -10316,6 +10470,7 @@ impl ZenithApp {
                 self.open_file(&f);
             }
         }
+        self.notices_window(ctx);
         self.toasts_ui(ctx);
 
         // Agents may edit files on disk; poll for external changes now and then.
